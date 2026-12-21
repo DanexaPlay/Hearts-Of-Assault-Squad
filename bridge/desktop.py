@@ -10,6 +10,34 @@ from .core import BridgeError,read_json,write_json
 
 SIZE=(1707,1067)
 
+def viewport(x,y,width,height):
+    if width<800 or height<600:raise BridgeError('Game window is too small for menu recognition')
+    if abs(width/height-16/9)<=.03:
+        # Centre-anchored menu at the reference height. Keep the same transform
+        # for recognition, calibration and the click, including negative origins.
+        cropped=round(height*SIZE[0]/SIZE[1])
+        x+=(width-cropped)//2
+        width=cropped
+    elif abs(width/height-16/10)>.03:
+        raise BridgeError('Uncalibrated aspect ratio. Open the prepared mission manually')
+    return x,y,x+width,y+height
+
+
+def load_profile(root):
+    root=Path(root)
+    bundled=root/'assets/mow-ui/profile.json'
+    local=root/'runtime/ui-reference/profile.json'
+    profile=read_json(bundled) if bundled.is_file() else {}
+    if local.is_file():
+        for key,spec in read_json(local).items():
+            if not isinstance(spec,dict):raise BridgeError('Invalid UI profile')
+            if 'reference' in spec:
+                profile[key]=spec
+            else:
+                profile[key]={**profile.get(key,{}),**spec}
+    return profile
+
+
 def bank_button(profile,mission_slot,registered_slots=None):
     spec=profile.get('mow_map_bank',{})
     if registered_slots is not None and set(spec.get('missions',{}))!=set(registered_slots):
@@ -43,13 +71,23 @@ class GameDesktop:
     def __init__(self,cfg,root):
         if os.name!='nt':raise BridgeError('Game UI driver requires Windows')
         self.cfg=cfg;self.root=Path(root)
-        local_profile=self.root/'runtime/ui-reference/profile.json'
-        self.profile=read_json(local_profile) if local_profile.is_file() else {}
-        mow_profile=self.root/'assets/mow-ui/profile.json'
-        if mow_profile.exists():self.profile.update(read_json(mow_profile))
+        self.profile=load_profile(self.root)
         self.u=ctypes.WinDLL('user32',use_last_error=True);self.k=ctypes.WinDLL('kernel32',use_last_error=True)
-        self.u.SetProcessDPIAware()
+        # Set the worker thread to per-monitor physical pixels before reading
+        # any coordinates. The status panel runs in a separate process.
+        try:
+            dpi=self.u.SetThreadDpiAwarenessContext
+            dpi.argtypes=[W.HANDLE]
+            dpi.restype=W.HANDLE
+            if not dpi(ctypes.c_void_p(-4)):self.u.SetProcessDPIAware()
+        except AttributeError:self.u.SetProcessDPIAware()
+        self.u.GetClientRect.argtypes=[W.HWND,ctypes.POINTER(W.RECT)]
+        self.u.ClientToScreen.argtypes=[W.HWND,ctypes.POINTER(W.POINT)]
         self.u.GetForegroundWindow.restype=W.HWND
+        self.u.WindowFromPoint.argtypes=[W.POINT]
+        self.u.WindowFromPoint.restype=W.HWND
+        self.u.GetAncestor.argtypes=[W.HWND,W.UINT]
+        self.u.GetAncestor.restype=W.HWND
         self.u.IsWindow.argtypes=[W.HWND];self.u.SetForegroundWindow.argtypes=[W.HWND]
         self.u.PostMessageW.argtypes=[W.HWND,W.UINT,W.WPARAM,W.LPARAM];self.u.PostMessageW.restype=W.BOOL
         self.u.IsWindowVisible.argtypes=[W.HWND];self.u.ShowWindow.argtypes=[W.HWND,ctypes.c_int]
@@ -87,7 +125,7 @@ class GameDesktop:
         rect=W.RECT()
         if not self.u.GetWindowRect(found[0],ctypes.byref(rect)):return False
         width,height=rect.right-rect.left,rect.bottom-rect.top
-        return width>=800 and height>=600 and abs(width/height-SIZE[0]/SIZE[1])<=.03
+        return width>=800 and height>=600
     def activate(self,game):
         self.expected=(Path(self.cfg[game])/('hoi4.exe' if game=='hoi4' else 'mowas_2.exe')).resolve()
         found=self.windows_for(game)
@@ -98,14 +136,19 @@ class GameDesktop:
         if self.u.GetAsyncKeyState(0x1b)&0x8000:raise BridgeError('UI transfer cancelled with Escape')
         if not self.handle or self.u.GetForegroundWindow()!=self.handle or self.executable(self.handle)!=self.expected:
             raise BridgeError('Game lost foreground focus; UI transfer stopped')
+    def client_bounds(self):
+        rect=W.RECT()
+        origin=W.POINT()
+        if not self.u.GetClientRect(self.handle,ctypes.byref(rect)) or not self.u.ClientToScreen(self.handle,ctypes.byref(origin)):
+            raise BridgeError('Cannot read game client area')
+        return viewport(origin.x,origin.y,rect.right,rect.bottom)
     def capture(self):
         from PIL import ImageGrab
-        self.guard();rect=W.RECT();self.u.GetWindowRect(self.handle,ctypes.byref(rect))
-        self.bounds=(max(0,rect.left),max(0,rect.top),min(self.u.GetSystemMetrics(0),rect.right),min(self.u.GetSystemMetrics(1),rect.bottom))
-        x,y,r,b=self.bounds
-        if r-x<800 or b-y<600:raise BridgeError('Game window is too small for the calibrated UI')
-        if abs((r-x)/(b-y)-SIZE[0]/SIZE[1])>.03:raise BridgeError('Game aspect ratio differs from the calibrated UI')
-        return ImageGrab.grab(bbox=self.bounds).resize(SIZE)
+        self.guard()
+        self.bounds=self.client_bounds()
+        image=ImageGrab.grab(bbox=self.bounds,all_screens=True).resize(SIZE)
+        self.guard()
+        return image
     def matches(self,scene):
         from PIL import Image
         spec=self.profile[scene]
@@ -135,8 +178,17 @@ class GameDesktop:
         raise BridgeError('Expected UI did not appear: '+scene)
     def click(self,scene,x,y):
         if not self.matches(scene):raise BridgeError('Unexpected screen before click: '+scene)
-        self.guard();left,top,right,bottom=self.bounds
-        self.u.SetCursorPos(round(left+x*(right-left)/SIZE[0]),round(top+y*(bottom-top)/SIZE[1]))
+        self.guard()
+        if self.client_bounds()!=self.bounds:raise BridgeError('Game window moved during detection')
+        x,y=self.profile[scene].get('button',(x,y))
+        if not (0<x<SIZE[0] and 0<y<SIZE[1]):raise BridgeError('Invalid calibrated button')
+        left,top,right,bottom=self.bounds
+        point=W.POINT(round(left+x*(right-left)/SIZE[0]),round(top+y*(bottom-top)/SIZE[1]))
+        hit=self.u.WindowFromPoint(point)
+        if not hit or self.u.GetAncestor(hit,2)!=self.handle:
+            raise BridgeError('Game button is obscured')
+        if not self.u.SetCursorPos(point.x,point.y):
+            raise BridgeError('Could not position cursor')
         self.guard();self.u.mouse_event(2,0,0,0,0)
         try:time.sleep(.15)
         finally:self.u.mouse_event(4,0,0,0,0)
@@ -189,7 +241,7 @@ class GameDesktop:
         self.click('mow_campaign',850,251)
         # Initial autosave is the load acknowledgment. Never send Space blindly:
         # it can pause an already running mission instead of dismissing an intro.
-    def navigate_mission(self,timeout=120,progress=None,acknowledged=None,mission_slot=None,registered_slots=None):
+    def navigate_mission(self,timeout=12,progress=None,acknowledged=None,mission_slot=None,registered_slots=None):
         """User-run menu route; each click requires its observed source screen."""
         progress=progress or (lambda stage:None)
         campaign='mow_map_bank' if mission_slot else 'mow_campaign'

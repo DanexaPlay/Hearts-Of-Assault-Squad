@@ -3,8 +3,12 @@ import datetime,re,uuid
 from pathlib import Path
 from .core import BridgeError,write_json
 
-def connect_mod(cfg,project):
+def create_junction(live,target):
     import _winapi
+    _winapi.CreateJunction(str(live),str(target))
+
+
+def connect_mod(cfg,project):
     project=Path(project).resolve();live=Path(cfg['mow_live_mod']).resolve()
     mods=(Path(cfg['mow'])/'mods').resolve();target=mods/'HOI4_MoW_Bridge'
     if not live.is_relative_to(project) or live.name!='HOI4_MoW_Bridge': raise BridgeError('Editable mod must be inside this project')
@@ -25,7 +29,7 @@ def connect_mod(cfg,project):
         backup.parent.mkdir(parents=True,exist_ok=True)
         target.rename(backup)
     try:
-        _winapi.CreateJunction(str(live),str(target))
+        create_junction(live,target)
         if not target.is_junction() or target.resolve()!=live: raise BridgeError('Created junction did not match editable mod')
     except Exception:
         if backup and not target.exists():backup.rename(target)

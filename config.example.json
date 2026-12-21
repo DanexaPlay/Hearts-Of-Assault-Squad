@@ -77,6 +77,10 @@
   "auto_install_mow": true,
   "native_return_mode": "direct",
   "mow_auto_load": true,
+  "mow_menu_mode": "auto",
+  "hoi4_native_port": 17389,
+  "snapshot_wait_seconds": 120,
+  "file_wait_seconds": 45,
   "show_transfer_progress": true,
   "winter_maps": {
     "plains": [

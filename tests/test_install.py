@@ -13,7 +13,7 @@ class InstallTests(unittest.TestCase):
     def test_failed_junction_restores_original_mod(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);cfg,live,old=self.setup_folders(root)
-            with patch('_winapi.CreateJunction',side_effect=PermissionError('fixture failure')):
+            with patch('bridge.install.create_junction',side_effect=PermissionError('fixture failure')):
                 with self.assertRaises(PermissionError):connect_mod(cfg,root)
             self.assertEqual((old/'old.txt').read_text(),'preserve')
             self.assertFalse((old/'live.txt').exists())

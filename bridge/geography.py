@@ -8,10 +8,13 @@ from .core import BridgeError
 def neighbors(province,game_dir):
     import numpy as np
     from PIL import Image
-    root=Path(game_dir); rows={int(r[0]):r for r in csv.reader((root/'map/definition.csv').open(encoding='utf-8-sig'),delimiter=';')}
+    root=Path(game_dir)
+    with (root/'map/definition.csv').open(encoding='utf-8-sig',newline='') as stream:
+        rows={int(r[0]):r for r in csv.reader(stream,delimiter=';') if r}
     colors={tuple(map(int,r[1:4])):pid for pid,r in rows.items()}
     if province not in rows: raise BridgeError('Unknown province')
-    pixels=np.asarray(Image.open(root/'map/provinces.bmp').convert('RGB'))
+    with Image.open(root/'map/provinces.bmp') as image:
+        pixels=np.asarray(image.convert('RGB'))
     ys,xs=np.where(np.all(pixels==list(map(int,rows[province][1:4])),axis=2)); result=set()
     for dy,dx in ((0,1),(0,-1),(1,0),(-1,0)):
         y=np.clip(ys+dy,0,pixels.shape[0]-1); x=(xs+dx)%pixels.shape[1]
