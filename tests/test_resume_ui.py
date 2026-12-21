@@ -133,3 +133,38 @@ class ResumeTests(unittest.TestCase):
         d.client_bounds=Mock(return_value=(-1920,0,0,1200))
         with self.assertRaises(BridgeError):d.click('mow_main',850,233)
         d.u.mouse_event.assert_not_called()
+
+    def test_recovery_rejects_parent_escape(self):
+        self.target.mkdir()
+        outside=self.root/'outside'
+        outside.write_bytes(b'keep')
+        write_json(self.session/'install-plan.json',[
+            {'path':'../outside','existed':False,'new_sha256':digest(b'keep')}])
+        with self.assertRaisesRegex(BridgeError,'Unsafe'):restore_install(self.session,self.target)
+        self.assertEqual(outside.read_bytes(),b'keep')
+
+    def test_profile_requires_complete_gem_blocks(self):
+        from bridge.compatibility import check_profile
+        profile=self.root/'game_progress.set'
+        for data in (b'',b'{{}',b'\xff\xff'):
+            profile.write_bytes(data)
+            with self.assertRaisesRegex(BridgeError,'game_progress'):check_profile(profile)
+        profile.write_text('{profile {name "Игрок }"}}',encoding='utf-8-sig')
+        check_profile(profile)
+
+    def test_share_report_omits_personal_paths_and_logs(self):
+        from bridge.compatibility import diagnose
+        (self.root/'VERSION').write_text('0.2.1-experimental')
+        root=self.root/'sessions/automatic'
+        session=root/('a'*32)
+        write_json(root/'active-transition.json',{'session':str(session)})
+        write_json(session/'transition.json',{'status':'result_ready','native_return_stage':'check_blocked',
+                   'battle_id':'b'*32,'requested_at_ns':1,'driver_error':'private-name'})
+        cfg={**self.cfg,'mow_progress':'private-name','hoi4':'private-name','mow':'private-name'}
+        with patch('bridge.core.ROOT',self.root),patch('bridge.compatibility.check_mow',side_effect=OSError('private-name')):
+            report=diagnose(cfg,share=True)
+        self.assertNotIn('private-name',str(report))
+        self.assertNotIn(str(self.root),str(report))
+        self.assertEqual(report['transfer']['stage'],'check_blocked')
+        self.assertEqual(report['transfer']['battle_id'],'b'*32)
+        self.assertFalse(report['ok'])

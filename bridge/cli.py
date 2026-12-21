@@ -7,7 +7,7 @@ from .clausewitz import read_save
 def main():
     p=argparse.ArgumentParser(description='HOI4 x MoW experimental bridge')
     sub=p.add_subparsers(dest='command',required=True)
-    sub.add_parser('doctor')
+    sub.add_parser('doctor').add_argument('--share',action='store_true',help='Omit local paths and raw errors')
     s=sub.add_parser('generate'); s.add_argument('battle'); s.add_argument('--out',required=True)
     s=sub.add_parser('result'); s.add_argument('session'); s.add_argument('mow_save')
     s=sub.add_parser('stage'); s.add_argument('session'); s.add_argument('--current-save')
@@ -28,7 +28,7 @@ def main():
         return watch(cfg,a.root,a.install,a.once,a.desktop,a.native)
     if a.command=='doctor':
         from .compatibility import diagnose
-        report=diagnose(cfg)
+        report=diagnose(cfg,share=a.share)
         print(json.dumps(report,ensure_ascii=False,indent=2))
         if not report['ok']:raise SystemExit(1)
         return

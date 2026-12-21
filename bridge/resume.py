@@ -13,6 +13,10 @@ def target_dir(cfg):
 
 def restore_install(session,target):
     """Validate every file before rollback. Never clobber unknown edits."""
+    # Windows may supply a short (8.3) name for the user's temp directory.
+    # Compare both sides of each containment check in the same namespace.
+    session=Path(session).resolve()
+    target=Path(target).resolve()
     manifest=session/'install-plan.json'
     if not manifest.exists():return
     if target.name!='HOI4_MoW_Bridge':raise BridgeError('Unexpected recovery folder')
@@ -21,9 +25,9 @@ def restore_install(session,target):
         rel=Path(entry['path'])
         dest=target/rel
         backup=session/'install-backup'/rel
-        if (rel.is_absolute() or '..' in rel.parts or dest.is_symlink()
+        if (rel.anchor or not rel.parts or '..' in rel.parts or dest.is_symlink()
                 or not dest.resolve().is_relative_to(target)
-                or not backup.resolve().is_relative_to(session.resolve())):
+                or not backup.resolve().is_relative_to(session/'install-backup')):
             raise BridgeError('Unsafe installation recovery path')
         old=entry.get('old_sha256')
         if entry['existed'] and (not old or digest(backup.read_bytes())!=old):
@@ -63,7 +67,7 @@ def finish_install(transfer,install,resuming=False):
     finally:ledger.db.close()
     if install:
         target=target_dir(transfer.cfg)
-        if str(target)!=p['install_target']:raise BridgeError('Installation path changed during transfer')
+        if target!=Path(p['install_target']).resolve():raise BridgeError('Installation path changed during transfer')
         if resuming:
             from .launch_native import running
             if running('mowas_2.exe') or running('mowas_2_ed.exe'):

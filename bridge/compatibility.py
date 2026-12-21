@@ -50,8 +50,19 @@ def check_mow(cfg):
     for name in ('map.pak','gamelogic.pak'):
         if not zipfile.is_zipfile(root/'resource'/name):
             raise BridgeError('Missing or unreadable MoW archive: '+name)
-    if not Path(cfg['mow_progress']).is_file():
+    check_profile(Path(cfg['mow_progress']))
+
+
+def check_profile(path):
+    from .gem import blocks
+    if not path.is_file():
         raise BridgeError('Selected MoW profile is missing. Run Install.cmd --mow-progress with the active profile.')
+    try:
+        text=path.read_text(encoding='utf-8-sig')
+        if not sum(1 for _ in blocks(text)):
+            raise BridgeError('Empty profile')
+    except ValueError as exc:
+        raise BridgeError('Invalid or incomplete game_progress.set. Check the selected MoW profile and retry.') from exc
 
 
 def verify_running_game(cfg,pids):
@@ -76,13 +87,14 @@ def verify_running_game(cfg,pids):
     finally:api.CloseHandle(handle)
 
 
-def diagnose(cfg):
+def diagnose(cfg,share=False):
     """No changes, no game startup and no HTTP calls."""
     import platform
     from .map_bank import validate_installed_bank
     from .native import NativeHOI
     from .core import ROOT
-    report={'platform':platform.system(),'python':platform.python_version(),
+    report={'bridge_version':(ROOT/'VERSION').read_text(encoding='utf8').strip(),
+            'platform':platform.system(),'python':platform.python_version(),
             'python_x64':sys.maxsize>2**32,'required_hoi4':NativeHOI.VERSION,
             'required_mow':'3.262.1','native_port':cfg.get('hoi4_native_port',17389),
             'menu_mode':cfg.get('mow_menu_mode','auto'),'checks':{}}
@@ -91,7 +103,7 @@ def diagnose(cfg):
             operation()
             report['checks'][name]='ok'
         except (ValueError,OSError,KeyError,ImportError,RuntimeError) as error:
-            report['checks'][name]=str(error)
+            report['checks'][name]=type(error).__name__ if share else str(error)
     def hoi():
         from native_trial.probe import signature,SIGNATURE
         if signature(Path(cfg['hoi4'])/'hoi4.exe')!=SIGNATURE:raise BridgeError('Unsupported HOI4 build')
@@ -110,6 +122,37 @@ def diagnose(cfg):
     check('mow',lambda:check_mow(cfg))
     check('mod_link',connection)
     if cfg.get('preinstalled_map_slots'):check('map_bank',lambda:validate_installed_bank(cfg['mow_live_mod']))
-    report['profile']=str(cfg['mow_progress'])
+    if not share:
+        report['profile']=str(cfg['mow_progress'])
+    else:
+        if report['menu_mode'] not in ('manual','auto'):report['menu_mode']='unknown'
+        if type(report['native_port']) is not int:report['native_port']=None
+    report['transfer']=transfer_summary(ROOT/'sessions/automatic')
     report['ok']=report['platform']=='Windows' and report['python_x64'] and all(s=='ok' for s in report['checks'].values())
     return report
+
+
+def transfer_summary(root):
+    """Only emit known identifiers and counters, never free-form logs or paths."""
+    import re
+    import time
+    from .core import read_json
+    active=root/'active-transition.json'
+    if not active.is_file():return {'stage':'idle'}
+    try:
+        session=Path(read_json(active)['session']).resolve()
+        if session.parent!=root.resolve() or not re.fullmatch('[0-9a-f]{32}',session.name):
+            raise BridgeError('Unknown session')
+        data=read_json(session/'transition.json')
+        stage=data.get('native_return_stage') or data['status']
+        if stage not in ('waiting_snapshot','reading_snapshot','installing','ready','mission_loaded',
+                         'result_ready','checking_direct','check_blocked','applying_direct','preparing',
+                         'loading','verified','mission_exited','failed','return_abandoned'):
+            stage='unknown'
+        summary={'session_id':session.name,'stage':stage,
+                 'elapsed_seconds':max(0,(time.time_ns()-int(data['requested_at_ns']))//10**9)}
+        if re.fullmatch('[0-9a-f]{32}',str(data.get('battle_id',''))):
+            summary['battle_id']=data['battle_id']
+        return summary
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError):
+        return {'stage':'unreadable'}

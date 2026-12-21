@@ -130,7 +130,7 @@ class TransferStability(unittest.TestCase):
             override = str(self.root / "alternative")
             args = SimpleNamespace(hoi4=override, mow=None, hoi4_user=None,
                                    mow_progress=None, non_interactive=True)
-            self.assertEqual(installer.discover(args)["hoi4"], override)
+            self.assertEqual(Path(installer.discover(args)["hoi4"]), Path(override).resolve())
 
     def test_late_progress_record_does_not_stop_watcher(self):
         b, _, _ = fixture("attacker")

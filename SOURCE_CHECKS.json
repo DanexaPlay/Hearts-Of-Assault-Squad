@@ -2,8 +2,8 @@
   "version": "0.2.1-experimental",
   "environment": "Linux x86_64, CPython 3.12.16",
   "source_tests": {
-    "run": 233,
-    "passed": 231,
+    "run": 236,
+    "passed": 234,
     "skipped": ["installed MoW map generation", "Windows junction replacement"],
     "failures": 0,
     "errors": 0
