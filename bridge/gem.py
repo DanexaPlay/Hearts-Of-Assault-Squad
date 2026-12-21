@@ -121,6 +121,10 @@ def _generate(b,cfg,output):
     else:
         if b.get('source')=='hoi4_text_save': raise BridgeError('Re-export this old snapshot to obtain full battalion composition')
         roster=make_roster(b,cfg)
+    if cfg.get('preinstalled_map_slots') and b.get('source')=='hoi4_text_save':
+        from .map_bank import validate_installed_bank
+        slots=validate_installed_bank(cfg['mow_live_mod'])['slots']
+        cfg={**cfg,'_installed_maps':{slot['source_map'] for slot in slots}}
     map_name,warning=choose_map(b['terrain'],b.get('river_crossing',False),cfg,b.get('weather'))
     archive=Path(cfg['mow'])/'resource/map.pak'
     # Complete map slots are registered before engine startup. Each terrain

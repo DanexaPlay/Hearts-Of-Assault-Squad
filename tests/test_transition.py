@@ -38,7 +38,7 @@ class TransitionTests(unittest.TestCase):
     def test_worker_rejects_second_request_without_stopping_first_result_monitor(self):
         from unittest.mock import Mock
         from bridge.transition import _watch,TransitionBusy
-        transfer=Mock();transfer.pending={'status':'mission_loaded','path':'first'}
+        transfer=Mock();transfer.io_wait={};transfer.pending={'status':'mission_loaded','path':'first'}
         transfer.request.side_effect=TransitionBusy('A tactical transition is already active')
         transfer.find_fresh_snapshot.return_value=None;transfer.collect_loaded.return_value=None;transfer.collect_final.return_value=None
         cfg={'hoi4_user':'example'}
@@ -122,11 +122,11 @@ class TransitionTests(unittest.TestCase):
         from unittest.mock import Mock
         from bridge.transition import _watch
         with tempfile.TemporaryDirectory() as folder:
-            transfer=Mock();transfer.pending={'status':'ready','path':folder}
+            transfer=Mock();transfer.io_wait={};transfer.pending={'status':'ready','path':folder}
             transfer.find_fresh_snapshot.return_value=None
             transfer.collect_loaded.return_value=None;transfer.collect_final.return_value=None
             cfg={'hoi4_user':folder,'mow_auto_load':True}
-            with patch('bridge.requests.RequestWatcher') as watcher,patch('bridge.transition.AutomaticTransfer',return_value=transfer),patch('bridge.native.NativeHOI'),patch('bridge.mow_launch.recover_acknowledgment',return_value=False),patch('bridge.mow_launch.start',side_effect=BridgeError('Overlay obscured prompt')),patch('bridge.transition.time.sleep',side_effect=StopIteration):
+            with patch('bridge.requests.RequestWatcher') as watcher,patch('bridge.transition.AutomaticTransfer',return_value=transfer),patch('bridge.native.NativeHOI'),patch('bridge.mow_launch.recover_acknowledgment',return_value=False),patch('bridge.launch_native.running',return_value=True),patch('bridge.mow_launch.start',side_effect=BridgeError('Overlay obscured prompt')),patch('bridge.transition.time.sleep',side_effect=StopIteration):
                 watcher.return_value.poll.return_value=[]
                 with self.assertRaises(StopIteration):_watch(cfg,Path(folder),install=True,native=True)
             self.assertEqual(transfer.pending['mow_launch']['stage'],'manual_wait')
@@ -137,7 +137,7 @@ class TransitionTests(unittest.TestCase):
         from bridge.transition import release_completed
         for menu in [True,False]:
             with tempfile.TemporaryDirectory() as folder:
-                transfer=Mock();transfer.pending={'status':'result_ready','strategic_result_applied':True,'path':folder}
+                transfer=Mock();transfer.io_wait={};transfer.pending={'status':'result_ready','strategic_result_applied':True,'path':folder}
                 with patch('bridge.launch_native.running',return_value=True),patch('bridge.desktop.GameDesktop') as desktop:
                     if menu:desktop.return_value.confirm_mow_menu.return_value={'kind':'recognized_mow_menu','scene':'mow_main'}
                     else:desktop.return_value.confirm_mow_menu.side_effect=BridgeError('Still in a mission')
@@ -155,7 +155,7 @@ class TransitionTests(unittest.TestCase):
     def test_native_worker_resumes_archived_unattempted_result_after_restart(self):
         from unittest.mock import Mock
         from bridge.transition import _watch
-        transfer=Mock();transfer.pending={'status':'result_ready','path':'example'}
+        transfer=Mock();transfer.io_wait={};transfer.pending={'status':'result_ready','path':'example'}
         transfer.find_fresh_snapshot.return_value=None
         transfer.collect_loaded.return_value=None;transfer.collect_final.return_value=None
         cfg={'hoi4_user':'example'}

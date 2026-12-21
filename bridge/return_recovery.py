@@ -173,6 +173,75 @@ def main():
         write_json(ROOT/'runtime/partial-return-resolution.json',result)
         print('Current campaign backed up. Old partial result retired without additional losses. Start_Native_Bridge.cmd can now be started.',flush=True)
 
+def reconcile_direct(transfer,cfg):
+    """Reconcile a stopped worker without ever reissuing an uncertain command."""
+    import sqlite3
+    from contextlib import closing
+    pending=transfer.pending
+    if (not pending or pending.get('status')!='result_ready' or pending.get('strategic_result_applied')
+            or pending.get('native_return_stage') not in ('checking_direct','applying_direct','check_blocked')):
+        return
+    if cfg.get('native_return_mode')!='direct':
+        raise BridgeError('Restore direct return mode for the active battle')
+    session=Path(pending['path'])
+    b=read_json(session/'battle.json')
+    bid=b['id']
+    if pending.get('battle_id')!=bid or not (session/'ledger.sqlite').is_file():
+        raise BridgeError('Return ledger or battle identity missing')
+    with closing(sqlite3.connect(session/'ledger.sqlite')) as db:
+        row=db.execute('SELECT status, snapshot, result FROM battles WHERE id=?',(bid,)).fetchone()
+        if not row or json.loads(row[1])!=b:raise BridgeError('Return ledger does not match battle')
+        record=session/'live-return.json'
+        if row[0]=='exported' and row[2] is None and not record.exists() and not (session/'native-return.json').exists():
+            # The old and new implementations both commit the claim before apply.
+            # Full preflight checks campaign, original unit state and both flags again.
+            pending['native_return_stage']='checking_direct'
+            transfer._record()
+            return
+        if row[0] not in ('live_applying','live_failed','applied'):
+            raise BridgeError('Return ledger requires inspection')
+        plan=read_json(session/'live-plan.json')
+        if plan['battle_id']!=bid or plan['campaign_id']!=b['campaign_id'] or plan['combat_id']!=b['combat_id']:
+            raise BridgeError('Return plan does not match battle')
+        report=json.loads(row[2]) if row[2] else read_json(record)
+        if report['battle_id']!=bid or report.get('test_fixture'):
+            raise BridgeError('Unrecognized return report')
+        if row[0]=='applied' and report['stage']=='verified':
+            # SQLite commit succeeded but JSON publication was interrupted.
+            write_json(record,report)
+        else:
+            if row[0]=='live_failed' and report['stage']=='failed_requires_inspection':
+                write_json(record,report)
+            client=LiveHOI()
+            health=client.client.health()
+            if not health['paused'] or health['game_hour']!=plan['before']['hour']:
+                raise BridgeError('Uncertain return. Inspect the original paused campaign')
+            # Inspect and check all postconditions and receipts in one read-only call.
+            query="""local p=%s
+local s=HMB_LIVE.inspect(p)
+assert(s.flags['hmb_'..p.battle_id]==1 and not s.flags['hmb_pending_'..p.battle_id],
+       'Previous strategic return was started. Inspect the return report')
+HMB_LIVE.verify_result(p,s)
+return HMB_LIVE.json(s)""" % lua(plan)
+            state=json.loads(client.client.request('/lua',query,timeout=30)['result'])
+            if (state['campaign_id']!=b['campaign_id'] or state['hour']!=health['game_hour']
+                    or state['flags'].get('hmb_'+bid)!=1 or 'hmb_pending_'+bid in state['flags']):
+                raise BridgeError('Receipt verification failed')
+            end=client.client.health()
+            if not end['paused'] or end['game_hour']!=health['game_hour']:
+                raise BridgeError('Campaign changed during receipt verification')
+            report.update(stage='verified',after=state,health_after=end,receipt_only_recovery=True)
+            with db:
+                changed=db.execute("UPDATE battles SET status='applied', result=? WHERE id=? AND status=?",
+                                   (json.dumps(report),bid,row[0]))
+                if changed.rowcount!=1:raise BridgeError('Return state changed during reconciliation')
+            write_json(record,report)
+        pending.update(native_return_stage='verified',strategic_result_applied=True,
+                       return_verification={'kind':'live_state','report':str(record),
+                                            'save_or_load_used':False,'receipt_only_recovery':True})
+        transfer._record()
+
+
 if __name__=='__main__':
     import argparse
     parser=argparse.ArgumentParser();parser.add_argument('--keep-current',action='store_true');args=parser.parse_args()

@@ -7,9 +7,15 @@ def digest(data): return hashlib.sha256(data).hexdigest()
 def read_json(path): return json.loads(Path(path).read_text(encoding='utf-8-sig'))
 def write_json(path,obj):
     path=Path(path); path.parent.mkdir(parents=True,exist_ok=True)
-    tmp=path.with_suffix(path.suffix+'.tmp')
-    tmp.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf8')
-    os.replace(tmp,path)
+    tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
+    try:
+        with tmp.open('x',encoding='utf8') as stream:
+            json.dump(obj,stream,ensure_ascii=False,indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp,path)
+    finally:
+        tmp.unlink(missing_ok=True)
 def config():
     return read_json(ROOT/('config.json' if (ROOT/'config.json').is_file() else 'config.example.json'))
 
@@ -62,15 +68,21 @@ def resolve_country(country,ideology,cfg=None):
     return choices[int(digest(country.encode())[:8],16)%len(choices)]
 def choose_map(terrain,river=False,cfg=None,weather=None):
     cfg=cfg or config(); wanted='river' if river else terrain
+    available=cfg.get('_installed_maps')
+    def installed(choices):
+        return [name for name in choices or [] if available is None or name in available]
     actual=cfg['terrain_approximations'].get(wanted,wanted)
     snowy=bool(weather and (weather.get('snow_cover',0)>0 or {'snow','blizzard'}&set(weather.get('conditions',[]))))
     if snowy:
         winter=cfg.get('winter_terrain_approximations',{}).get(actual,actual)
-        choices=cfg.get('winter_maps',{}).get(winter)
+        choices=installed(cfg.get('winter_maps',{}).get(winter))
         if not choices:raise BridgeError('No existing winter map configured for '+str(actual))
         note=f'{wanted} -> {winter} (winter terrain approximation)' if winter!=wanted else None
         return choices[0],note
-    choices=cfg['maps'].get(actual)
+    choices=installed(cfg['maps'].get(actual))
+    if not choices and actual=='desert' and available is not None:
+        actual='plains'
+        choices=installed(cfg['maps'].get(actual))
     if not choices: raise BridgeError('No existing map configured for '+str(wanted))
     return choices[0], None if actual==wanted else f'{wanted} -> {actual} (approximation)'
 def make_roster(b,cfg=None):

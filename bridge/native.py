@@ -13,7 +13,10 @@ from .core import BridgeError, write_json
 class NativeHOI:
     VERSION = '1.19.3.0-c01a3d50'
 
-    def __init__(self, port=17389):
+    def __init__(self, port=None):
+        if port is None:
+            from .core import config
+            port=config().get('hoi4_native_port',17389)
         if not isinstance(port, int) or not 1024 <= port <= 65535:
             raise BridgeError('Invalid native bridge port')
         self.url = f'http://127.0.0.1:{port}'

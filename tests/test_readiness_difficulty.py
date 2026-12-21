@@ -102,7 +102,8 @@ class ReadinessDifficultyTests(unittest.TestCase):
                     {'combat_id':'3:62','province':10,'attacker':[d],'defender':[]}]}
                 b={'id':'a'*32,'attacker':{'divisions':[d]},'defender':{'divisions':[]}}
                 organization={'units':{'1:51':{'current':30,'maximum':60}}}
-                with patch('bridge.transition.read_campaign',return_value=c),patch('bridge.transition.vanilla_metadata',return_value={'state':1,'terrain':'plains','source':'fixture'}),patch('bridge.transition.export_combat',return_value=b),patch('bridge.native.NativeHOI') as native,patch('bridge.transition.generate',return_value={}) as generate,patch('bridge.transition.Ledger'):
+                with patch('bridge.transition.read_campaign',return_value=c),patch('bridge.transition.vanilla_metadata',return_value={'state':1,'terrain':'plains','source':'fixture'}),patch('bridge.transition.export_combat',return_value=b),patch('bridge.native.NativeHOI') as native,patch('bridge.transition.generate',return_value={}) as generate,patch('bridge.resume.Ledger') as ledger:
+                    ledger.return_value.db.execute.return_value.fetchone.return_value=None
                     native.return_value.organization_snapshot.return_value=organization
                     if failure:native.return_value.organization_snapshot.side_effect=BridgeError('stale snapshot')
                     if failure:

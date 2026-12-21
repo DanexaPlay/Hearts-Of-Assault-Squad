@@ -7,7 +7,7 @@ from .clausewitz import read_save
 def main():
     p=argparse.ArgumentParser(description='HOI4 x MoW experimental bridge')
     sub=p.add_subparsers(dest='command',required=True)
-    sub.add_parser('doctor')
+    sub.add_parser('doctor').add_argument('--share',action='store_true',help='Omit local paths and raw errors')
     s=sub.add_parser('generate'); s.add_argument('battle'); s.add_argument('--out',required=True)
     s=sub.add_parser('result'); s.add_argument('session'); s.add_argument('mow_save')
     s=sub.add_parser('stage'); s.add_argument('session'); s.add_argument('--current-save')
@@ -27,14 +27,11 @@ def main():
         from .transition import watch
         return watch(cfg,a.root,a.install,a.once,a.desktop,a.native)
     if a.command=='doctor':
-        report={k:{'path':cfg[k],'installed':(Path(cfg[k])/exe).is_file()} for k,exe in [('hoi4','hoi4.exe'),('mow','mowas_2.exe')]}
-        report['limitations']=['No binary save decoder',
-            'Native HOI4 capture uses a background text snapshot; direct strategic return avoids save/load',
-            'Multiple simultaneous battles require explicit identification; ambiguous requests are rejected',
-            'Battalions, equipment mix, crews, capture scoring, HUD, preparation and timeout verified in regular MoW; map classifications are curated',
-            'Men of War mission opening remains manual in native mode; opt-in only',
-            'Native mode requires hoi4_lua v0.5 and HOI4 1.19.3.0-c01a3d50']
-        print(json.dumps(report,ensure_ascii=False,indent=2)); return
+        from .compatibility import diagnose
+        report=diagnose(cfg,share=a.share)
+        print(json.dumps(report,ensure_ascii=False,indent=2))
+        if not report['ok']:raise SystemExit(1)
+        return
     if a.command=='inspect-save':
         _,tree=read_save(a.save)
         print(json.dumps({'top_level':[n.key for n in tree.children if n.key],

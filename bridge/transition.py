@@ -3,13 +3,22 @@
 The game UI drivers are separate: this module never claims that a snapshot
 was taken or that MoW loaded a mission merely because files were generated.
 """
-import hashlib,re,shutil,time,uuid
+import hashlib,re,shutil,time,uuid,sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from .core import BridgeError,Ledger,write_json,digest,vanilla_data_compatible
+from .core import BridgeError,write_json,digest,vanilla_data_compatible
 from .hoi import read_campaign,export_combat,vanilla_metadata
 from .gem import generate,parse_result,analyze_saved_actors,saved_variable
 from .core import read_json,archive_result_evidence
+
+def file_signature(*paths):
+    signature=[]
+    for path in paths:
+        try:stat=path.stat()
+        except FileNotFoundError:signature.append(None)
+        else:signature.append((stat.st_mtime_ns,stat.st_size,stat.st_ino))
+    return tuple(signature)
+
 
 class TransitionBusy(BridgeError):
     """An expected rejected request; the existing transition must keep running."""
@@ -135,6 +144,8 @@ def install_generated_mod(source,target,session,initialize_bank=False):
                 entry={'path':rel.as_posix(),'existed':True,'operation':'hide_previous_menu'}
                 hidden.append(entry)
             manifest+=hidden
+        for entry in manifest:
+            if entry['existed']:entry['old_sha256']=digest((backup/entry['path']).read_bytes())
         write_json(session/'install-plan.json',manifest)
         for p,entry in zip(files,manifest):
             dest=target/p.relative_to(source);dest.parent.mkdir(parents=True,exist_ok=True)
@@ -172,6 +183,8 @@ class AutomaticTransfer:
     def __init__(self,cfg,root):
         self.cfg=cfg;self.root=Path(root);self.saves=Path(cfg['hoi4_user'])/'save games'
         self.baseline=snapshot_signatures(self.saves);self.pending=None;self.seen=set();self.stable={};self.result_stable={}
+        self.io_wait={}
+        self.wait_started=time.monotonic()
         self.root.mkdir(parents=True,exist_ok=True)
         self.active_file=self.root/'active-transition.json'
         if self.active_file.exists():
@@ -179,13 +192,29 @@ class AutomaticTransfer:
             if not session.is_relative_to(self.root.resolve()): raise BridgeError('Active transition is outside the session root')
             self.pending=read_json(session/'transition.json')
             if Path(self.pending['path']).resolve()!=session: raise BridgeError('Active transition path mismatch')
+            if self.pending['status']=='mission_exited' and self.pending.get('strategic_result_applied') and self.pending.get('mission_exit_verification'):
+                self.active_file.unlink()
+                self.pending=None
+            elif self.pending['status'] in ('ready','mission_loaded') and (session/'result.json').is_file():
+                from .core import validate_result
+                battle=read_json(session/'battle.json')
+                result=read_json(session/'result.json')
+                validate_result(battle,result)
+                archive_result_evidence(result,session)
+                self.pending.update(status='result_ready',result_file=str(session/'result.json'),result_winner=result['winner'])
+                self._record()
     def request(self,line):
         fields=request_fields(line)
         key=(fields.get('country'),fields['seq']) if 'seq' in fields else hashlib.sha256(line.encode()).hexdigest()
-        if key in self.seen: return None
+        # Scope log deduplication to the active transition. An earlier save
+        # can legitimately reuse the same country and request sequence.
+        if self.pending and self.pending['status']!='failed' and key in self.seen:return None
         if self.pending and not (self.pending['status']=='failed' and not self.pending.get('installation')):
             raise TransitionBusy('A tactical transition is already active; finish and leave its mission before starting another')
-        self.seen.add(key)
+        self.seen={key}
+        self.wait_started=time.monotonic()
+        self.io_wait.clear()
+        self.result_stable.clear()
         path=self.root/uuid.uuid4().hex;path.mkdir(parents=True,exist_ok=False)
         self.pending={'status':'waiting_snapshot','request':fields,'path':str(path.resolve()),'requested_at_ns':time.time_ns(),'line':line}
         self.stable={};self._record();return self.pending
@@ -197,15 +226,30 @@ class AutomaticTransfer:
         if not self.pending or self.pending['status']!='result_ready': raise BridgeError('A verified final result is required before release')
         self.pending['status']='mission_exited';self._record()
         self.active_file.unlink();self.pending=None
+    def wait_for_io(self,key,error):
+        now=time.monotonic()
+        start=self.io_wait.setdefault(key,now)
+        if now-start>=self.cfg.get('file_wait_seconds',45):
+            raise BridgeError('Timed out waiting for '+key+': '+str(error)) from error
+
     def collect_final(self):
+        try:
+            result=self._collect_final()
+            self.io_wait.pop('MoW save files',None)
+            return result
+        except (PermissionError,FileNotFoundError,UnicodeDecodeError) as error:
+            self.wait_for_io('MoW save files',error)
+            return None
+
+    def _collect_final(self):
         if not self.pending or self.pending['status'] not in ('ready','mission_loaded'):return None
         session=Path(self.pending['path']);b=read_json(session/'battle.json');roster=read_json(session/'roster.json')
         progress=Path(self.cfg['mow_progress']);saves=progress.parent/'save'
         for folder in sorted(saves.glob('autosave*'),key=lambda p:p.stat().st_mtime_ns,reverse=True):
             native=folder/'mission.scn';game=folder/'game.scn'
             if not native.is_file() or not game.is_file():continue
-            signature=tuple((p.stat().st_mtime_ns,p.stat().st_size) for p in (native,game))
-            if signature[0][0]<self.pending['requested_at_ns']:continue
+            signature=file_signature(native,game,progress)
+            if None in signature[:2] or signature[0][0]<self.pending['requested_at_ns']:continue
             if self.result_stable.get(str(folder))!=signature:
                 self.result_stable[str(folder)]=signature;continue
             raw=native.read_bytes()
@@ -213,10 +257,16 @@ class AutomaticTransfer:
             try:
                 result=parse_result(b,roster,folder,progress)
             except BridgeError as error:
-                if signature!=tuple((p.stat().st_mtime_ns,p.stat().st_size) for p in (native,game)):continue
+                if signature!=file_signature(native,game,progress):continue
+                if str(error) in ('No matching gameover record for terminal autosave','Unclosed GEM block','Terminal autosave gameover record is not recognized'):
+                    self.wait_for_io('MoW completion record',error)
+                    continue
                 text=raw.decode('utf-8-sig');finished=False
                 try:finished=saved_variable(text,'hmb_finished')==1
                 except BridgeError:pass
+                if finished and str(error)=='No unique terminal autosave thread':
+                    self.wait_for_io('MoW completion record',error)
+                    continue
                 if not finished:
                     from .gem import terminal_autosave_winner
                     try:
@@ -226,13 +276,30 @@ class AutomaticTransfer:
                     write_json(session/'result-read-error.json',{'battle_id':b['id'],'path':str(native.resolve()),'error':str(error),'signature':signature})
                     raise BridgeError('Finished tactical result could not be verified: '+str(error)) from error
                 continue # Initial/nonterminal autosaves are expected while playing.
-            if signature!=tuple((p.stat().st_mtime_ns,p.stat().st_size) for p in (native,game)):continue
-            result=archive_result_evidence(result,session)
+            if signature!=file_signature(native,game,progress):continue
+            try:result=archive_result_evidence(result,session)
+            except BridgeError:
+                if signature!=file_signature(native,game,progress):continue
+                raise
+            self.io_wait.clear()
             write_json(session/'result.json',result)
             self.pending.update(status='result_ready',result_file=str(session/'result.json'),result_winner=result['winner'])
             self._record();return result
         return None
     def collect_loaded(self):
+        try:
+            loaded=self._collect_loaded()
+            self.io_wait.pop('MoW initial save',None)
+            return loaded
+        except (PermissionError,FileNotFoundError,UnicodeDecodeError) as error:
+            self.wait_for_io('MoW initial save',error)
+            return None
+        except BridgeError as error:
+            if str(error)!='Unclosed GEM block':raise
+            self.wait_for_io('MoW initial save',error)
+            return None
+
+    def _collect_loaded(self):
         if not self.pending or self.pending['status']!='ready':return None
         session=Path(self.pending['path']);b=read_json(session/'battle.json');roster=read_json(session/'roster.json')
         saves=Path(self.cfg['mow_progress']).parent/'save'
@@ -246,7 +313,7 @@ class AutomaticTransfer:
             raw=native.read_bytes()
             if ('hmb_'+b['id']).encode() not in raw:continue
             text=raw.decode('utf-8-sig');game_raw=game.read_bytes()
-            if saved_variable(text,'hmb_initial_snapshot')!=1 or saved_variable(text,'hmb_finished')!=0:continue
+            if saved_variable(text,'hmb_finished')!=0 or saved_variable(text,'hmb_initial_snapshot')!=1:continue
             audit=analyze_saved_actors(roster,text,game_raw.decode('utf-8-sig'))
             if signature!=tuple((p.stat().st_mtime_ns,p.stat().st_size) for p in (native,game)):continue
             evidence={'path':str(native.resolve()),'sha256':digest(raw),'companions':[{'path':str(game.resolve()),'sha256':digest(game_raw)}]}
@@ -256,27 +323,43 @@ class AutomaticTransfer:
             self.pending.update(status='mission_loaded',engine_load_verified=True);self._record();return report
         return None
     def find_fresh_snapshot(self):
-        current=snapshot_signatures(self.saves)
+        if self.pending and self.pending['status']!='waiting_snapshot':return None
+        if self.pending and self.pending.get('native_save_name'):
+            stem=self.pending['native_save_name']
+            if stem!='HMB_transition_'+Path(self.pending['path']).name:
+                raise BridgeError('Unexpected named snapshot')
+            current={}
+            for suffix in ('.hoi4','_temp.hoi4'):
+                candidate=self.saves/(stem+suffix)
+                try:stat=candidate.stat()
+                except (FileNotFoundError,PermissionError):continue
+                if candidate.is_file() and not candidate.is_symlink() and stat.st_size:
+                    current[str(candidate.resolve())]=(stat.st_mtime_ns,stat.st_size)
+        else:
+            current=snapshot_signatures(self.saves)
         if not self.pending or self.pending['status']!='waiting_snapshot':
             self.baseline=current;return None
-        changed=[p for p,stat in current.items() if stat!=self.baseline.get(p) and stat[0]>=self.pending['requested_at_ns']-2_000_000_000]
         if self.pending.get('native_save_name'):
-            stem=self.pending['native_save_name']
-            changed=[p for p in changed if Path(p).name in (stem+'.hoi4',stem+'_temp.hoi4')]
+            changed=list(current)
+        else:
+            changed=[p for p,stat in current.items() if stat!=self.baseline.get(p) and stat[0]>=self.pending['requested_at_ns']-2_000_000_000]
         if not changed:return None
         candidate=max(changed,key=lambda p:current[p][0]);signature=current[candidate]
         if self.stable.get(candidate)!=signature:
             self.stable[candidate]=signature;return None
         return Path(candidate)
     def prepare(self,snapshot,install=False):
-        if not self.pending or self.pending['status']!='waiting_snapshot': raise BridgeError('No pending tactical request')
+        if not self.pending or self.pending['status'] not in ('waiting_snapshot','reading_snapshot'):
+            raise BridgeError('No pending tactical request')
         started=time.perf_counter();checkpoint=started;timings={}
         session=Path(self.pending['path']);source=Path(snapshot)
         before=(source.stat().st_mtime_ns,source.stat().st_size)
-        preserved=session/'hoi4-source.hoi4';shutil.copy2(source,preserved)
+        preserved=session/'hoi4-source.hoi4'
+        if source.resolve()!=preserved.resolve():shutil.copy2(source,preserved)
         after=(source.stat().st_mtime_ns,source.stat().st_size)
         if before!=after: raise BridgeError('Snapshot is still being written; retry after it is stable')
-        self.pending['status']='reading_snapshot';self._record()
+        self.pending.update(status='reading_snapshot',snapshot_sha256=digest(preserved.read_bytes()))
+        self._record()
         def mark(stage):
             nonlocal checkpoint
             now=time.perf_counter();timings[stage]=round(now-checkpoint,4);checkpoint=now
@@ -304,32 +387,48 @@ class AutomaticTransfer:
                 write_json(session/'native-organization.json',organization)
                 b.update(organization_snapshot=organization['units'],organization_scaling_required=True)
             mark('native_organization')
+            if self.pending.get('native_capture_verified') and self.cfg.get('native_return_mode')=='direct':
+                from .live import check_outcomes
+                check_outcomes(b,self.cfg)
+                mark('check_outcomes')
             b['transition_note']='Button request matched to real saved combat; automated game capture and mission loading still require a driver'
             report=generate(b,self.cfg,session)
             mark('generate_mission')
-            ledger=Ledger(session/'ledger.sqlite');ledger.register(b);ledger.db.close()
-            self.pending.update(status='ready',battle_id=b['id'],combat_id=combat['combat_id'],mission=report,preserved_snapshot=str(preserved.resolve()))
-            if install:
-                target=Path(self.cfg.get('mow_live_mod',str(Path(self.cfg['mow'])/'mods/HOI4_MoW_Bridge')))
-                self.pending['installation']=install_generated_mod(session/'mow_mod',target,session)
+            from .resume import finish_install,target_dir
+            write_json(session/'battle.json',b)
+            self.pending.update(status='installing',battle_id=b['id'],combat_id=combat['combat_id'],
+                mission=report,preserved_snapshot=str(preserved.resolve()),
+                battle_file_sha256=digest((session/'battle.json').read_bytes()),
+                install_target=str(target_dir(self.cfg)) if install else None)
+            self._record()
+            finish_install(self,install)
             mark('register_and_install')
             self._record();return self.pending
         except Exception as error:
-            self.pending.update(status='failed',error=str(error));self._record();raise
+            if self.pending['status'] not in ('installing','ready'):self.pending['status']='failed'
+            self.pending['error']=str(error)
+            self._record()
+            raise
 
 @contextmanager
 def worker_lock(root):
     """Prevent two services from receiving/acting on the same button request."""
-    import msvcrt
+    import os
+    if os.name=='nt':import msvcrt
+    else:import fcntl
     root=Path(root);root.mkdir(parents=True,exist_ok=True)
     with (root/'worker.lock').open('a+b') as stream:
         if stream.seek(0,2)==0:stream.write(b'0');stream.flush()
         stream.seek(0)
-        try:msvcrt.locking(stream.fileno(),msvcrt.LK_NBLCK,1)
+        try:
+            if os.name=='nt':msvcrt.locking(stream.fileno(),msvcrt.LK_NBLCK,1)
+            else:fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except OSError as error:raise BridgeError('Another transition worker is already running') from error
         try:yield
         finally:
-            stream.seek(0);msvcrt.locking(stream.fileno(),msvcrt.LK_UNLCK,1)
+            stream.seek(0)
+            if os.name=='nt':msvcrt.locking(stream.fileno(),msvcrt.LK_UNLCK,1)
+            else:fcntl.flock(stream,fcntl.LOCK_UN)
 
 def watch(cfg,root,install=False,once=False,desktop=False,native=False):
     with worker_lock(root):return _watch(cfg,root,install,once,desktop,native)
@@ -339,13 +438,24 @@ def complete_native_return(automatic,cfg):
     """No implicit fallback after a direct mutation could have started."""
     if automatic.pending.get('strategic_result_applied'):
         raise BridgeError('Strategic result already applied; refusing another return')
-    if automatic.pending.get('native_return_stage'):
+    stage=automatic.pending.get('native_return_stage')
+    if stage and (stage not in ('checking_direct','check_blocked') or cfg.get('native_return_mode')!='direct'):
         raise BridgeError('Previous strategic return was started; inspect its report before continuing')
     session=automatic.pending['path'];mode=cfg.get('native_return_mode','prepared_save')
     if mode=='direct':
-        from .live import apply_session
-        automatic.pending['native_return_stage']='applying_direct';automatic._record()
-        returned=apply_session(session)
+        from .live import apply_session,PreflightBlocked
+        automatic.pending['native_return_stage']='checking_direct'
+        automatic._record()
+        try:
+            returned=apply_session(session)
+        except PreflightBlocked:
+            automatic.pending['native_return_stage']='check_blocked'
+            automatic._record()
+            raise
+        except Exception:
+            automatic.pending['native_return_stage']='applying_direct'
+            automatic._record()
+            raise
         verification={'kind':'live_state','report':str(Path(session)/'live-return.json'),'save_or_load_used':False}
     elif mode=='prepared_save':
         from .native_return import prepare as prepare_return,load as load_return
@@ -386,6 +496,8 @@ def _watch(cfg,root,install=False,once=False,desktop=False,native=False):
         from .native import NativeHOI
         controller=NativeHOI(cfg.get('hoi4_native_port',17389))
         controller.health()
+        from .return_recovery import reconcile_direct
+        reconcile_direct(automatic,cfg)
         if cfg.get('mow_auto_load') and not install:
             raise BridgeError('Automatic MoW loading requires installation enabled')
     if desktop:
@@ -393,9 +505,16 @@ def _watch(cfg,root,install=False,once=False,desktop=False,native=False):
         from .core import ROOT
         driver=GameDesktop(cfg,ROOT)
         if not install:raise BridgeError('Desktop transfer requires installation enabled')
+    from .resume import resume_preparation
+    resume_preparation(automatic,controller,install)
     auto_mow=bool(controller and cfg.get('mow_auto_load'))
     recovered=False
     if auto_mow:
+        if automatic.pending and automatic.pending['status']=='ready':
+            launch=automatic.pending.get('mow_launch',{})
+            if launch.get('stage') in ('starting','navigating'):
+                launch.update(stage='manual_wait',error='Navigation interrupted. Verify the prepared mission manually.')
+                automatic._record()
         from .mow_launch import recover_acknowledgment
         recovered=recover_acknowledgment(automatic)
     from .status import SilentStatus,TransferStatus
@@ -436,16 +555,32 @@ def _watch(cfg,root,install=False,once=False,desktop=False,native=False):
                     for old in automatic.saves.glob(stem+'*.hoi4'):shutil.copy2(old,backup/old.name)
                     driver.save_snapshot()
             snapshot=automatic.find_fresh_snapshot()
-            if (driver or controller) and automatic.pending and automatic.pending['status']=='waiting_snapshot' and time.time_ns()-automatic.pending['requested_at_ns']>120_000_000_000:
-                raise BridgeError('HOI4 did not produce a fresh save within 120 seconds')
+            if (driver or controller) and automatic.pending and automatic.pending['status']=='waiting_snapshot' and not snapshot and time.monotonic()-automatic.wait_started>cfg.get('snapshot_wait_seconds',120):
+                raise BridgeError('HOI4 did not produce a stable save within the configured timeout')
             if snapshot:
                 print('Fresh snapshot found; generating tactical mission.',flush=True)
                 status.update('generate',session=automatic.pending['path'])
                 if controller:
                     state=controller.health();capture=automatic.pending['native_health']
-                    if not state['paused'] or state['game_hour']!=capture['game_hour']:raise BridgeError('Campaign changed before mission generation')
+                    if not state['paused'] or state['game_hour']!=capture['game_hour'] or state.get('date')!=capture.get('date'):
+                        raise BridgeError('Campaign changed before mission generation')
+                    if not automatic.pending.get('native_capture_verified'):
+                        if not automatic.pending.get('selected_combat'):
+                            raise BridgeError('Missing native combat selection for recovered capture')
+                        # The named save arrived after a timeout. The reader still
+                        # verifies campaign, exact participants, request and hour.
+                        automatic.pending.update(native_capture_verified=True,recovered_capture=True)
                 if driver and not driver.mission_menu_ready():raise BridgeError('Leave MoW at the bridge mission menu before a desktop transfer')
-                report=automatic.prepare(snapshot,install)
+                try:
+                    report=automatic.prepare(snapshot,install)
+                except (FileNotFoundError,PermissionError,BridgeError) as error:
+                    if automatic.pending['status']!='waiting_snapshot' or (
+                            isinstance(error,BridgeError) and 'still being written' not in str(error)):raise
+                    automatic.wait_for_io('HOI4 snapshot',error)
+                    automatic.stable.clear()
+                    time.sleep(.5)
+                    continue
+                automatic.io_wait.pop('HOI4 snapshot',None)
                 print('Mission ready: '+report['mission']['path'],flush=True)
                 if controller and not auto_mow:status.update('manual',session=automatic.pending['path'])
                 if driver:driver.load_mission();load_started=time.monotonic()
@@ -486,6 +621,8 @@ def _watch(cfg,root,install=False,once=False,desktop=False,native=False):
             if result:
                 print('Final tactical result verified and archived.',flush=True)
                 if not controller:print('Leave the old mission before another transfer.',flush=True)
+            if automatic.io_wait and automatic.pending and not result:
+                status.update('waiting_files',session=automatic.pending['path'])
             if auto_mow and automatic.pending and automatic.pending['status'] in ('ready','mission_loaded'):
                 from .mow_launch import engine_failure
                 failure=engine_failure(automatic,cfg)
@@ -510,14 +647,15 @@ def _watch(cfg,root,install=False,once=False,desktop=False,native=False):
                     from .desktop import GameDesktop
                     try:GameDesktop(cfg,Path(__file__).resolve().parents[1]).activate('hoi4')
                     except BridgeError as error:print('Result is applied; switch back to HOI4 manually: '+str(error),flush=True)
-        except (OSError,BridgeError,ValueError,KeyError) as error:
+        except (OSError,ValueError,KeyError,ImportError,sqlite3.Error) as error:
             print('Transition stopped safely: '+str(error),flush=True)
             status.update('error',session=automatic.pending['path'] if automatic.pending else None,error=str(error))
             if driver or controller:
                 if driver:driver.diagnose(error)
                 if automatic.pending:
                     automatic.pending['driver_error']=str(error)
-                    if automatic.pending['status']=='waiting_snapshot':automatic.pending['status']='failed'
+                    if automatic.pending['status']=='waiting_snapshot' and not automatic.pending.get('native_save_name'):
+                        automatic.pending['status']='failed'
                     automatic._record()
                 return {'status':'driver_stopped','error':str(error),'session':automatic.pending}
             if once and automatic.pending and automatic.pending['status']=='failed':return automatic.pending

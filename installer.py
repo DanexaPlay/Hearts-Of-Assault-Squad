@@ -60,7 +60,12 @@ def choose_path(title, initial, file=False, non_interactive=False):
 
 def discover(args):
     if (ROOT / 'config.json').is_file():
-        return json.loads((ROOT / 'config.json').read_text(encoding='utf-8-sig'))
+        cfg=json.loads((ROOT / 'config.json').read_text(encoding='utf-8-sig'))
+        for key in ('hoi4','mow','hoi4_user','mow_progress'):
+            explicit=getattr(args,key,None)
+            if explicit:cfg[key]=str(Path(explicit).resolve())
+        cfg['mow_live_mod']=str(ROOT / 'runtime/HOI4_MoW_Bridge')
+        return cfg
     common = steam_libraries(); docs = Configure.documents()
     def game(explicit, name, exe):
         if explicit:
@@ -94,6 +99,8 @@ def validate(cfg):
         raise ValueError('Не найден settings.txt HOI4. Запусти HOI4 один раз и закрой её.')
     if Path(cfg['mow_live_mod']).resolve() != (ROOT / 'runtime/HOI4_MoW_Bridge').resolve():
         raise ValueError('Конфигурация относится к другой папке проекта; используй отдельный config.json.')
+    from bridge.compatibility import check_mow
+    check_mow(cfg)
     # Import only the immutable executable signature reader; never call its trial.
     from native_trial.probe import signature, SIGNATURE
     if signature(Path(cfg['hoi4']) / 'hoi4.exe') != SIGNATURE:
@@ -201,6 +208,8 @@ def install_worker(cfg, args):
     from bridge.launch_native import running
     from bridge.map_bank import prepare_bank, supported_maps, validate_installed_bank
     from bridge.transition import worker_lock
+    from bridge.compatibility import check_dependencies
+    check_dependencies()
     with worker_lock(ROOT / 'sessions/automatic'):
         if any(running(exe) for exe in ('hoi4.exe', 'mowas_2.exe', 'mowas_2_ed.exe')):
             raise ValueError('Закрой HOI4, MoW и редактор, затем запусти Install.cmd снова.')
@@ -223,9 +232,17 @@ def install_worker(cfg, args):
             prepare_bank(settings, fixture, ROOT / 'runtime/install-map-bank', install=True)
         print('[6/6] Подключаем моды и текстовые снимки HOI4…', flush=True)
         backup = ROOT / 'backups' / ('installer_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:6])
-        report = integrate(cfg, backup, args.replace_existing)
+        with ExitStack() as undo:
+            backed_write(ROOT / 'config.json', json.dumps(cfg,ensure_ascii=False,indent=2).encode('utf8'),
+                         backup / 'config.json', undo)
+            report = integrate(cfg, backup, args.replace_existing)
+            undo.pop_all()
         write_json(ROOT / 'runtime/installation-complete.json', {'status':'installed','game_load_verified':False,'backup':str(backup),'connection':report})
     print('\nУСТАНОВКА ЗАВЕРШЕНА.\n1. В лаунчере HOI4 включи HOI4 Men of War Bridge (experimental).\n2. В MoW включи HOI4_MoW_Bridge и один раз перезапусти игру.\n3. Запускай Start_Native_Bridge.cmd. Папку установки больше не перемещай.\nСохранения кампаний не изменялись.', flush=True)
+
+
+def supported_host():
+    return os.name=='nt' and sys.version_info>=(3,12) and struct.calcsize('P')==8
 
 
 def main():
@@ -235,7 +252,7 @@ def main():
     for name in ('dry-run','non-interactive','replace-existing','worker','elevated'):
         parser.add_argument('--' + name, action='store_true')
     args = parser.parse_args()
-    if os.name != 'nt' or sys.version_info < (3,12) or struct.calcsize('P') != 8:
+    if not supported_host():
         raise ValueError('Нужны Windows x64 и Python 3.12+ x64.')
     print('[1/6] Определяем папки игр и профиль…', flush=True)
     cfg = discover(args); validate(cfg)
@@ -256,10 +273,12 @@ def main():
         args.replace_existing = True
     if args.worker:
         install_worker(cfg, args); return
-    print('[2/6] Сохраняем локальную конфигурацию…', flush=True)
-    if not (ROOT / 'config.json').exists():
-        with (ROOT / 'config.json').open('x', encoding='utf8') as stream:
-            json.dump(cfg, stream, ensure_ascii=False, indent=2)
+    print('[2/6] Проверяем локальную конфигурацию…', flush=True)
+    if (ROOT / 'config.json').exists():
+        previous=json.loads((ROOT/'config.json').read_text(encoding='utf-8-sig'))
+        for field in ('hoi4','mow','hoi4_user','mow_progress','mow_live_mod'):
+            if previous.get(field)!=cfg[field]:
+                print(field, previous.get(field),'→',cfg[field],flush=True)
     print('[3/6] Готовим изолированный Python и зависимости…', flush=True)
     python = ROOT / '.venv/Scripts/python.exe'
     if not python.is_file():
@@ -267,6 +286,8 @@ def main():
     env = {**os.environ, 'PYTHONUTF8':'1'}
     run_logged([str(python), '-m', 'pip', 'install', '--disable-pip-version-check', '-r', str(ROOT / 'requirements.txt')], env=env)
     command = [str(python), str(ROOT / 'installer.py'), '--worker', '--non-interactive']
+    for field in ('hoi4','mow','hoi4_user','mow_progress'):
+        command.extend(['--'+field.replace('_','-'), str(Path(cfg[field]).resolve())])
     if args.replace_existing:
         command.append('--replace-existing')
     if args.elevated:

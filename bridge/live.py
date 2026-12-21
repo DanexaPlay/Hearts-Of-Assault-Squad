@@ -32,6 +32,9 @@ def build_plan(b,result,state,retreats=None,test_fixture=False):
     if not combat or combat['province']!=b['province']:raise BridgeError('Selected combat is no longer present')
     if any(key!=b['combat_id'] and c['province']==b['province'] for key,c in state['combats'].items()):
         raise BridgeError('Another combat is active in the same province')
+    from .formations import unit_definitions
+    from .core import config
+    definitions=unit_definitions(config()['hoi4'])
     plan=selector(b,retreats)
     plan['provinces']={p:True for p in state['provinces']}
     plan.update(battle_id=b['id'],campaign_id=b['campaign_id'],combat_id=b['combat_id'],
@@ -48,7 +51,7 @@ def build_plan(b,result,state,retreats=None,test_fixture=False):
             if not current:raise BridgeError('Participating division missing')
             if (current['country'],current['owner'],current['logical_country'],current['province'],current['template_id'],current['manpower'])!=(d['country'],d['country'],d['country'],d['province'],int(d['template']['id'].split(':')[0]),d['manpower']):
                 raise BridgeError('Live division identity, template or manpower changed: '+d['id'])
-            normalized=vanilla_strength_from_manpower(d)
+            normalized=vanilla_strength_from_manpower(d,definitions)
             valid_hp={fixed(d['strength_hp'])}
             if normalized is not None:valid_hp.add(fixed(normalized))
             if current['hp'] not in valid_hp or abs(current['org']-fixed(d['organization_points']))>1:
@@ -80,30 +83,27 @@ def build_plan(b,result,state,retreats=None,test_fixture=False):
             if side=='attacker' and not target['loser']:
                 target['province']=b['province']
             changed={**d,'manpower':remaining}
-            target['hp']=fixed(vanilla_strength_from_manpower(changed)) if normalized is not None else None
+            target['hp']=fixed(vanilla_strength_from_manpower(changed,definitions)) if normalized is not None else None
             if target['hp'] is None:raise BridgeError('Template HP cannot be verified')
             plan['targets'][d['id']]=target
     return plan
 
 
-def apply_session(session,retreats=None,test_fixture=False):
-    from .core import Ledger,config,vanilla_data_compatible,archive_result_evidence
+class PreflightBlocked(BridgeError):
+    """No gameplay command was dispatched. Only a fresh preflight is safe."""
+
+
+def inspect_plan(client,health,b,result,cfg,retreats=None,test_fixture=False):
     from .geography import neighbors
-    session=Path(session).resolve();b=read_json(session/'battle.json');result=read_json(session/'result.json')
-    record=session/'live-return.json'
-    if record.exists():raise BridgeError('Direct return already attempted; inspect its report instead of reapplying')
-    if not vanilla_data_compatible(b.get('source_mods',[])):raise BridgeError('Live return requires the supported vanilla gameplay data')
-    if not (test_fixture and result.get('evidence',{}).get('kind')=='test_fixture'):archive_result_evidence(result,session)
-    client=LiveHOI();health=client.client.health()
-    if not health['paused'] or health['date']!=b['snapshot_date']:raise BridgeError('Expected original paused battle date')
-    ledger=Ledger(session/'ledger.sqlite')
-    row=ledger.db.execute('SELECT status FROM battles WHERE id=?',(b['id'],)).fetchone()
-    ledger.db.close()
-    if not row or row[0]!='exported':raise BridgeError('Battle is not awaiting its first application')
-    cfg=config();retreats=retreats or {};nearby={}
+    retreats=dict(retreats or {})
+    nearby={}
+    by_province={}
     if result['winner']=='attacker':
         for d in b['defender']['divisions']:
-            nearby[d['id']]=neighbors(d['province'],cfg['hoi4'])
+            province=d['province']
+            if province not in by_province:
+                by_province[province]=neighbors(province,cfg['hoi4'])
+            nearby[d['id']]=by_province[province]
     select=selector(b,retreats)
     for values in nearby.values():
         select['provinces'].update({str(p):True for p in values})
@@ -117,29 +117,83 @@ def apply_session(session,retreats=None,test_fixture=False):
                 if not choices:raise BridgeError('No safe friendly retreat destination')
                 retreats[d['id']]=choices[0]
             if retreats[d['id']] not in choices:raise BridgeError('Unsafe/nonadjacent retreat destination')
-    plan=build_plan(b,result,state,retreats,test_fixture)
+    return build_plan(b,result,state,retreats,test_fixture),retreats,select
+
+
+def check_outcomes(b,cfg):
+    """Preflight both winners without creating a result or changing game state."""
+    from .core import digest
+    client=LiveHOI()
+    health=client.client.health()
+    if not health['paused'] or health['date']!=b['snapshot_date']:
+        raise BridgeError('Expected original paused battle date')
+    for winner in ('attacker','defender'):
+        preview={'battle_id':b['id'],'winner':winner,'evidence':{'kind':'test_fixture'},
+                 'battle_sha256':digest(json.dumps(b,sort_keys=True).encode()),
+                 'losses':{side:[{'index':i,'loss_ratio':0,'manpower_lost':0}
+                                 for i,_ in enumerate(b[side]['divisions'])]
+                           for side in ('attacker','defender')}}
+        inspect_plan(client,health,b,preview,cfg,test_fixture=True)
+
+
+def _prepare_session(session,retreats=None,test_fixture=False):
+    from .core import Ledger,config,vanilla_data_compatible,archive_result_evidence
+    session=Path(session).resolve();b=read_json(session/'battle.json');result=read_json(session/'result.json')
+    record=session/'live-return.json'
+    if record.exists():raise BridgeError('Direct return already attempted; inspect its report instead of reapplying')
+    if not vanilla_data_compatible(b.get('source_mods',[])):raise BridgeError('Live return requires the supported vanilla gameplay data')
+    if not (test_fixture and result.get('evidence',{}).get('kind')=='test_fixture'):archive_result_evidence(result,session)
+    client=LiveHOI();health=client.client.health()
+    if not health['paused'] or health['date']!=b['snapshot_date']:raise BridgeError('Expected original paused battle date')
+    ledger=Ledger(session/'ledger.sqlite')
+    row=ledger.db.execute('SELECT status,snapshot FROM battles WHERE id=?',(b['id'],)).fetchone()
+    ledger.db.close()
+    if not row or row[0]!='exported' or json.loads(row[1])!=b:raise BridgeError('Battle is not awaiting its first application')
+    plan,retreats,select=inspect_plan(client,health,b,result,config(),retreats,test_fixture)
+    return client,health,b,plan,retreats,select
+
+
+def apply_session(session,retreats=None,test_fixture=False):
+    from .core import Ledger
+    session=Path(session).resolve()
+    record=session/'live-return.json'
+    if record.exists():raise BridgeError('Existing return report requires inspection')
+    try:
+        client,health,b,plan,retreats,select=_prepare_session(session,retreats,test_fixture)
+    except (OSError,ValueError,KeyError,ImportError) as error:
+        write_json(session/'return-check.json',{'stage':'blocked','error':str(error)})
+        raise PreflightBlocked(str(error)) from error
+    state=plan['before']
     write_json(session/'live-plan.json',plan)
     report={'stage':'applying','battle_id':b['id'],'save_or_load_used':False,'test_fixture':test_fixture,'before':state,'retreats':retreats}
-    write_json(record,report)
+    # Commit the intent before any gameplay mutation, even across a hard stop.
     ledger=Ledger(session/'ledger.sqlite')
-    with ledger.db:
-        changed=ledger.db.execute("UPDATE battles SET status='live_applying' WHERE id=? AND status='exported'",(b['id'],))
-        if changed.rowcount!=1:
-            ledger.db.close();raise BridgeError('Another worker already claimed this return')
     try:
+        with ledger.db:
+            changed=ledger.db.execute("UPDATE battles SET status='live_applying',result=? WHERE id=? AND status='exported'",(json.dumps(report),b['id']))
+            if changed.rowcount!=1:raise BridgeError('Another worker already claimed this return')
+    except Exception:
+        ledger.db.close()
+        raise
+    try:
+        write_json(record,report)
         report['after']=client.apply(plan)
         after_health=client.client.health()
         if not after_health['paused'] or after_health['game_hour']!=health['game_hour']:raise BridgeError('Campaign advanced during live return')
         report.update(stage='verified',health_after=after_health)
-        with ledger.db:ledger.db.execute("UPDATE battles SET status='applied',result=? WHERE id=? AND status='live_applying'",(json.dumps(report),b['id']))
+        with ledger.db:
+            changed=ledger.db.execute("UPDATE battles SET status='applied',result=? WHERE id=? AND status='live_applying'",(json.dumps(report),b['id']))
+            if changed.rowcount!=1:raise BridgeError('Return ledger changed before confirmation')
     except Exception as error:
         report.update(stage='failed_requires_inspection',error=str(error))
         try:report['partial_state']=client.inspect(select)
         except Exception:pass
-        with ledger.db:ledger.db.execute("UPDATE battles SET status='live_failed' WHERE id=?",(b['id'],))
+        with ledger.db:
+            ledger.db.execute("UPDATE battles SET status='live_failed',result=? WHERE id=? AND status='live_applying'",(json.dumps(report),b['id']))
         raise
     finally:
-        write_json(record,report);ledger.db.close()
+        ledger.db.close()
+        write_json(record,report)
     return report
 
 

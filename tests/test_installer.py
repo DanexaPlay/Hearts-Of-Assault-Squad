@@ -32,7 +32,7 @@ class InstallerTests(unittest.TestCase):
         for cause in ('running','build'):
             with tempfile.TemporaryDirectory() as temporary:
                 root=Path(temporary)
-                with patch.object(installer,'ROOT',root),patch.object(installer,'discover',return_value={}),patch.object(installer,'validate',side_effect=ValueError('unsupported build') if cause=='build' else None),patch('bridge.launch_native.running',return_value=True),patch.object(installer,'run_logged') as execute,patch('sys.argv',['installer.py','--non-interactive']),patch('sys.stdout',new_callable=io.StringIO):
+                with patch.object(installer,'ROOT',root),patch.object(installer,'supported_host',return_value=True),patch.object(installer,'discover',return_value={}),patch.object(installer,'validate',side_effect=ValueError('unsupported build') if cause=='build' else None),patch('bridge.launch_native.running',return_value=True),patch.object(installer,'run_logged') as execute,patch('sys.argv',['installer.py','--non-interactive']),patch('sys.stdout',new_callable=io.StringIO):
                     with self.assertRaises(ValueError):installer.main()
                     execute.assert_not_called()
                 self.assertEqual(list(root.iterdir()),[])
@@ -104,7 +104,7 @@ class InstallerTests(unittest.TestCase):
     def test_dry_run_never_creates_config_venv_or_downloads(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary)
-            with patch.object(installer,'ROOT',root),patch.object(installer,'discover',return_value={'fixture':True}),patch.object(installer,'validate'),patch('bridge.launch_native.running',return_value=False),patch.object(installer,'run_logged') as execute,patch('Configure.download_native') as download,patch('sys.argv',['installer.py','--dry-run','--non-interactive']),patch('sys.stdout',new_callable=io.StringIO):
+            with patch.object(installer,'ROOT',root),patch.object(installer,'supported_host',return_value=True),patch.object(installer,'discover',return_value={'fixture':True}),patch.object(installer,'validate'),patch('bridge.launch_native.running',return_value=False),patch.object(installer,'run_logged') as execute,patch('Configure.download_native') as download,patch('sys.argv',['installer.py','--dry-run','--non-interactive']),patch('sys.stdout',new_callable=io.StringIO):
                 installer.main();execute.assert_not_called();download.assert_not_called()
             self.assertEqual(list(root.iterdir()),[])
 

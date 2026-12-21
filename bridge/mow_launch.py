@@ -69,6 +69,8 @@ def start(automatic,cfg,root,progress=None):
     try:
         needs_restart=installation.get('requires_engine_restart') and running('mowas_2.exe')
         manual_restart=existing_fresh_engine(target,log) if needs_restart else None
+        if needs_restart and not manual_restart and cfg.get('mow_menu_mode')=='manual':
+            raise BridgeError('Restart MoW to reload resources before starting the prepared mission')
         if needs_restart and not manual_restart:
             if acknowledged():
                 state.update(stage='mission_loaded',game_load_verified=True);automatic._record();return state
@@ -104,6 +106,8 @@ def start(automatic,cfg,root,progress=None):
                 raise BridgeError('MoW process or installed resources changed during restart verification')
             (target/'.hmb-engine-restart.json').unlink()
             state.update(fresh_engine_resources_verified=True,manual_restart_verification=manual_restart)
+        if cfg.get('mow_menu_mode')=='manual':
+            raise BridgeError('Manual menu selected. Open the prepared mission in MoW')
         state['stage']='navigating';automatic._record()
         if installation.get('map_slot'):
             from .map_bank import validate_installed_bank

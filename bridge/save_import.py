@@ -170,7 +170,7 @@ def verify_loaded_save(report,path):
         raise BridgeError('This is the prepared file itself; select a new save made by HOI4 after loading')
     return {'path':str(Path(path).resolve()),'sha256':digest(raw),'battle_id':report['battle_id'],'strength_recalculated_by_engine':recalculated_strength,'stage':'fresh game save matches prepared outcome; engine origin supplied by user'}
 
-def vanilla_strength_from_manpower(division):
+def vanilla_strength_from_manpower(division,definitions=None):
     """Observed HOI4 1.19.3 load normalization; verify the exact computed value.
 
     Unsupported templates or additional HP modifiers fail the comparison rather
@@ -181,7 +181,7 @@ def vanilla_strength_from_manpower(division):
     if not components or required<=0: return None
     from .formations import unit_definitions
     from .core import config
-    definitions=unit_definitions(config()['hoi4'])
+    if definitions is None:definitions=unit_definitions(config()['hoi4'])
     if any(c['type'] not in definitions for c in components): return None
     from decimal import Decimal, ROUND_FLOOR
     maximum=sum(Decimal(str(definitions[c['type']]['max_strength'])) for c in components)

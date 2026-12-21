@@ -1,7 +1,8 @@
 """User entry point: start/reuse native HOI4, wait for campaign, run bridge."""
 import hashlib
 import os
-import subprocess,hashlib,os
+import subprocess
+import sqlite3
 import time
 from pathlib import Path
 from .core import ROOT,BridgeError,config,read_json
@@ -57,7 +58,12 @@ def process_started_at_ns(pid):
 
 
 def connect():
+    from .compatibility import check_dependencies
+    check_dependencies()
     cfg=config();client=NativeHOI(cfg.get('hoi4_native_port',17389));folder=ROOT/'native_trial'
+    if cfg.get('mow_progress'):
+        from .compatibility import check_mow
+        check_mow(cfg)
     if not running('hoi4.exe'):
         from native_trial.probe import signature,SIGNATURE
         exe=Path(cfg['hoi4'])/'hoi4.exe'
@@ -77,6 +83,8 @@ def connect():
                 stdout=stream,stderr=subprocess.STDOUT,creationflags=0x08000000)
         print('HOI4 launched with the native bridge. Load your campaign and leave this window open.',flush=True)
     else:
+        from .compatibility import verify_running_game
+        verify_running_game(cfg,process_ids('hoi4.exe'))
         print('Connecting to running HOI4. It must have been started with the native extension.',flush=True)
     deadline=time.monotonic()+600
     while time.monotonic()<deadline:
@@ -106,11 +114,14 @@ def main(retry_mow=False):
         if retry_mow:
             from .mow_launch import retry
             retry(transfer,cfg,ROOT)
-        _watch(cfg,root,install=True,native=True)
+        outcome=_watch(cfg,root,install=True,native=True)
+        if isinstance(outcome,dict) and outcome.get('status')=='driver_stopped':
+            raise BridgeError(outcome['error'])
 
 
 if __name__=='__main__':
     import argparse
     parser=argparse.ArgumentParser();parser.add_argument('--retry-mow',action='store_true');args=parser.parse_args()
     try:main(args.retry_mow)
-    except (BridgeError,OSError) as error:raise SystemExit('Bridge stopped: '+str(error))
+    except (ValueError,OSError,KeyError,sqlite3.Error) as error:
+        raise SystemExit('Bridge stopped: '+str(error))

@@ -53,6 +53,8 @@ def verified_cancel(automatic,cfg):
         result=automatic.collect_final()
         if result:raise BridgeError('The tactical battle has a final result. Restart the bridge to transfer it instead of cancelling.')
         if attempt==0:time.sleep(1)
+    if automatic.io_wait:
+        raise BridgeError('MoW files are incomplete. Wait for the result before cancelling.')
     return cancel(automatic,proof)
 
 
